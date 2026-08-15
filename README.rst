@@ -540,6 +540,426 @@ tox لتشغيل مصفوفة التحقق التي تشمل Python وmypy وpyl
 متاحة. إذا أردت اختبار التغيير في أمر واحد، ابدأ بالاختبار المقابل له بدل
 تشغيل كامل المصفوفة.
 
+اختيار نوع العنكبوت المناسب
+============================
+
+يوفر Scrapy أكثر من طريقة لبناء العنكبوت [25]_. ابدأ بـ ``scrapy.Spider`` عندما
+تحتاج إلى تحكم كامل في الطلبات والمحددات، واستخدم النوع المتخصص عندما يطابق
+شكل الموقع أو مصدر البيانات.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 76
+
+   * - النوع
+     - متى يُستخدم؟
+   * - ``scrapy.Spider``
+     - المواقع ذات التدفق المخصص، أو عندما تريد التحكم يدويًا في ``start()`` و``parse()`` وطلبات المتابعة.
+   * - ``CrawlSpider``
+     - المواقع التقليدية التي يمكن وصف روابطها بقواعد ``Rule`` و``LinkExtractor``، مثل المدونات والمتاجر.
+   * - ``SitemapSpider``
+     - المواقع التي تنشر Sitemap؛ غالبًا يكون أسرع وأوضح من اكتشاف كل الروابط داخل الصفحات.
+   * - ``XMLFeedSpider`` و``CSVFeedSpider``
+     - مصادر XML أو CSV التي تمثل البيانات نفسها بدل صفحات HTML.
+   * - ``scrapy runspider``
+     - تجربة ملف عنكبوت مستقل دون إنشاء مشروع كامل.
+
+في ``CrawlSpider`` تحدد ``Rule`` منطقة الروابط ونمطها وcallback الخاص بها.
+أما ``LinkExtractor`` فيدعم ``allow`` و``deny`` وتقييد النطاقات ومناطق CSS أو
+XPath وتصفية نص الرابط ومنع التكرار [9]_. لا تستخدم ``CrawlSpider`` إذا كانت
+عملية الانتقال تعتمد على حالة معقدة أو على API متسلسل؛ في هذه الحالة يكون
+العنكبوت الأساسي أوضح وأسهل في الاختبار.
+
+أنماط استخراج البيانات
+======================
+
+محددات CSS مناسبة للاختيارات الشائعة مثل ``.price`` و``article.product``،
+بينما تكون XPath مفيدة عند الاعتماد على البنية أو النص أو شروط أكثر تعقيدًا.
+تُبنى المحددات فوق parsel وlxml، ويمكن اختبارها قبل تشغيل الزحف:
+
+.. code-block:: pycon
+
+   >>> response.css("article.product h1::text").get(default="")
+   'Example product'
+   >>> response.css("a::attr(href)").getall()
+   ['/page/2/', '/product/1/']
+   >>> response.xpath("//article[contains(@class, 'product')]//text()").getall()
+   ['Example product', '...']
+
+تذكّر أن ``get()`` يعيد قيمة واحدة أو ``None``، وأن ``getall()`` يعيد قائمة.
+وعند تداخل محددات XPath استخدم ``.//`` ليكون المسار نسبيًا إلى العنصر
+الحالي؛ أما ``//`` فقد يبحث في المستند كله. يمكن استخدام ``::text`` و
+``::attr(name)`` مع CSS، و``.attrib`` عندما تريد قراءة خصائص العنصر مباشرة
+[10]_.
+
+للنصوص غير المنتظمة يمكن استعمال ``re()`` و``re_first()``، لكن لا تستخدم
+التعبيرات المنتظمة بدل محلل HTML كامل عندما تكون البنية متاحة. وإذا كانت
+الاستجابة JSON فاستخدم ``response.json()`` ثم تعامل مع القاموس الناتج، ويمكن
+تمرير HTML الموجود داخل JSON إلى ``Selector``.
+
+النماذج والعناصر وخطوط المعالجة
+===============================
+
+يمكن للعنكبوت أن ينتج قاموسًا عاديًا، أو ``scrapy.Item``، أو dataclass، أو
+attrs object، أو Pydantic model. استخدم ``scrapy.Item`` عندما تريد حقولًا
+معلنة تمنع أخطاء الأسماء، واستخدم Pydantic عندما تحتاج إلى تحقق من الأنواع
+وقت التشغيل. ويُفضَّل أن تستخدم المكونات المستقبلة لـ ``ItemAdapter`` حتى
+تعمل مع كل أنواع العناصر [11]_.
+
+.. code-block:: python
+
+   import scrapy
+
+
+   class Product(scrapy.Item):
+       name = scrapy.Field()
+       price = scrapy.Field()
+       url = scrapy.Field()
+
+
+   class ProductsSpider(scrapy.Spider):
+       name = "products"
+       start_urls = ["https://example.com/products"]
+
+       def parse(self, response):
+           for product in response.css("article.product"):
+               yield Product(
+                   name=product.css("h2::text").get(default="").strip(),
+                   price=product.css(".price::text").get(),
+                   url=response.url,
+               )
+
+بعد إنتاج العنصر، يمكن أن يمر في Item Pipeline لتنظيفه والتحقق منه وإزالة
+المكرر أو تخزينه. يجب أن يعيد ``process_item`` العنصر، أو يرفع
+``DropItem`` إذا كان يجب إسقاطه. ترتيب أرقام ``ITEM_PIPELINES`` من الأصغر
+إلى الأكبر هو ترتيب التنفيذ:
+
+.. code-block:: python
+
+   from itemadapter import ItemAdapter
+   from scrapy.exceptions import DropItem
+
+
+   class ValidateProductPipeline:
+       def process_item(self, item):
+           adapter = ItemAdapter(item)
+           if not adapter.get("name") or not adapter.get("price"):
+               raise DropItem("Product is missing name or price")
+           return item
+
+
+   ITEM_PIPELINES = {
+       "myproject.pipelines.ValidateProductPipeline": 300,
+   }
+
+لا يكفي وضع اسم pipeline في ملف Python؛ يجب تفعيله في ``ITEM_PIPELINES``.
+وعند الشك، ابحث في سجل التشغيل عن قائمة ``Enabled item pipelines`` [12]_.
+
+الطلبات والاستجابات وإدارة الأخطاء
+==================================
+
+يمثل ``Request`` طلب HTTP، ويمثل ``Response`` النتيجة التي يعيدها المنزّل.
+يمكن تحديد method وheaders وbody وcookies وpriority وcallback وerrback و
+``cb_kwargs`` حسب الحاجة:
+
+.. code-block:: python
+
+   import scrapy
+
+
+   class ApiSpider(scrapy.Spider):
+       name = "api"
+
+       async def start(self):
+           yield scrapy.Request(
+               "https://api.example.com/products",
+               headers={"Accept": "application/json"},
+               callback=self.parse_api,
+               errback=self.handle_error,
+               cb_kwargs={"source": "catalog"},
+           )
+
+       def parse_api(self, response, source):
+           data = response.json()
+           for product in data.get("items", []):
+               yield {"source": source, "name": product.get("name")}
+
+       def handle_error(self, failure):
+           self.logger.error("Request failed: %r", failure)
+
+استخدم ``cb_kwargs`` لتمرير بيانات التطبيق إلى callback. لا تنسخ ``meta``
+بالكامل إلى طلب لاحق دون سبب، لأن Scrapy قد يضع فيه بيانات داخلية مثل عداد
+إعادة المحاولة. استخدم ``errback`` للتعامل مع أخطاء DNS والمهلة والاستجابات
+غير الناجحة، ويمكن فحص ``failure`` لمعرفة نوع الخطأ [13]_.
+
+عند إرسال نموذج HTML استخدم ``FormRequest`` أو ``FormRequest.from_response``؛
+وعند توفر طلب ناجح في أدوات المطور يمكنك استخدام ``Request.from_curl()``
+لإعادة إنتاجه. مرر cookies عبر معامل ``cookies`` بدل كتابة رأس ``Cookie``
+يدويًا إذا كنت تريد أن تديرها ``CookiesMiddleware``.
+
+التصدير المتقدم وتخزين النتائج
+==============================
+
+بالإضافة إلى خيارات CLI، يمكن تعريف أكثر من feed مع إعدادات مختلفة داخل
+``settings.py``. الصيغ المضمنة هي JSON وJSON Lines وCSV وXML وPickle وMarshal؛
+أما التخزين فيمكن أن يكون على نظام الملفات أو stdout أو FTP أو S3 أو GCS
+بحسب الاعتماديات المتاحة [14]_.
+
+.. code-block:: python
+
+   FEEDS = {
+       "exports/products-%(time)s.jsonl": {
+           "format": "jsonlines",
+           "encoding": "utf-8",
+           "overwrite": False,
+           "indent": 0,
+       },
+       "exports/products.csv": {
+           "format": "csv",
+           "fields": ["name", "price", "url"],
+           "overwrite": True,
+       },
+   }
+
+يدعم URI الخاص بالتصدير placeholders مثل ``%(time)s`` و``%(name)s``، كما
+يدعم تقسيم الملف الكبير باستخدام ``FEED_EXPORT_BATCH_ITEM_COUNT`` مع
+``%(batch_id)d`` أو ``%(batch_time)s`` في اسم الملف. استخدم JSON Lines
+للملفات الكبيرة أو للتشغيل المتكرر؛ فهو يسمح بمعالجة كل سجل كسطر مستقل.
+ويمكن إضافة post-processing مثل gzip أو lzma، أو كتابة exporter مخصص عند
+الحاجة إلى صيغة غير مدعومة.
+
+الإعدادات العملية وملفات التعريف
+================================
+
+تُقرأ إعدادات Scrapy من عدة مستويات. إعدادات سطر الأوامر عبر ``-s`` لها
+الأولوية الأعلى، ثم إعدادات العنكبوت أو الإضافة أو المشروع بحسب نوعها، ثم
+الإعدادات الافتراضية العامة. استخدم ``scrapy settings --get NAME`` و
+``scrapy settings --getall`` لمعرفة القيمة الفعلية بدل التخمين [15]_.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 37 35
+
+   * - الهدف
+     - إعدادات شائعة
+     - ملاحظات
+   * - تهذيب الموقع
+     - ``ROBOTSTXT_OBEY``, ``DOWNLOAD_DELAY``, ``CONCURRENT_REQUESTS_PER_DOMAIN``
+     - ابدأ بمعدل محافظ واحترم شروط الموقع. Scrapy لا يحوّل ``Crawl-delay`` تلقائيًا إلى إعدادات.
+   * - التزامن
+     - ``CONCURRENT_REQUESTS``, ``CONCURRENT_REQUESTS_PER_DOMAIN``, ``DOWNLOAD_SLOTS``
+     - ارفعها تدريجيًا مع مراقبة 429 و503 والمهلات، لا لمجرد زيادة الرقم.
+   * - التهدئة التلقائية
+     - ``AUTOTHROTTLE_ENABLED``, ``AUTOTHROTTLE_START_DELAY``, ``AUTOTHROTTLE_MAX_DELAY``, ``AUTOTHROTTLE_TARGET_CONCURRENCY``
+     - تجعل التأخير يتكيف مع latency وتحترم حدود التزامن.
+   * - هوية الطلب
+     - ``USER_AGENT``, ``DEFAULT_REQUEST_HEADERS``, ``COOKIES_ENABLED``
+     - غيّرها عند الحاجة وبطريقة صادقة؛ لا تستخدمها لتجاوز ضوابط الموقع.
+   * - الإعادة والمهلة
+     - ``RETRY_ENABLED``, ``RETRY_TIMES``, ``DOWNLOAD_TIMEOUT``
+     - اضبطها حسب طبيعة الشبكة ونوع الأخطاء، ولا تعيد طلبات غير قابلة للإصلاح بلا حدود.
+   * - التخزين المؤقت أثناء التطوير
+     - ``HTTPCACHE_ENABLED``, ``HTTPCACHE_DIR``, ``HTTPCACHE_EXPIRATION_SECS``
+     - يوفر الوقت ويجعل إعادة التجارب أقرب إلى وضع offline.
+   * - إيقاف آمن
+     - ``CLOSESPIDER_TIMEOUT``, ``CLOSESPIDER_ITEMCOUNT``, ``CLOSESPIDER_PAGECOUNT``, ``CLOSESPIDER_ERRORCOUNT``
+     - يضع حدودًا تمنع تشغيلًا غير مقصود أو طويلًا.
+   * - سجل التشغيل
+     - ``LOG_LEVEL``, ``LOG_FILE``, ``LOG_FORMAT``
+     - استخدم ``INFO`` أو ``DEBUG`` أثناء التشخيص، وملفًا منفصلًا في التشغيل الطويل.
+   * - استئناف الزحف
+     - ``JOBDIR``
+     - يحفظ الطلبات والطلبات التي تمت زيارتها وحالة العنكبوت؛ استخدم مجلدًا مستقلًا لكل job.
+
+مثال إعداد محافظ للتطوير، وليس قيمة عامة مناسبة لكل موقع:
+
+.. code-block:: python
+
+   ROBOTSTXT_OBEY = True
+   DOWNLOAD_DELAY = 1.0
+   CONCURRENT_REQUESTS_PER_DOMAIN = 1
+   AUTOTHROTTLE_ENABLED = True
+   AUTOTHROTTLE_START_DELAY = 1.0
+   AUTOTHROTTLE_MAX_DELAY = 30.0
+   HTTPCACHE_ENABLED = True
+   LOG_LEVEL = "INFO"
+
+الوسطاء والإضافات والإشارات
+===========================
+
+استخدم Downloader Middleware لتعديل الطلب قبل التنزيل، أو الاستجابة بعده،
+أو معالجة proxy وheaders وretry وcache وrobots.txt. يفعل ذلك عبر
+``DOWNLOADER_MIDDLEWARES``؛ تُستدعى ``process_request`` بترتيب تصاعدي،
+وتُستدعى معالجة الاستجابة بترتيب عكسي. لتعطيل middleware مدمج، ضع مساره
+بقيمة ``None`` [16]_.
+
+.. code-block:: python
+
+   DOWNLOADER_MIDDLEWARES = {
+       "myproject.middlewares.AddRequestIdMiddleware": 543,
+       "scrapy.downloadermiddlewares.useragent.UserAgentMiddleware": None,
+   }
+
+تستخدم Spider Middleware لمعالجة مخرجات العنكبوت ومدخلاته، بينما تستخدم
+Extensions للمراقبة أو الإيقاف أو التكامل، وتستخدم Add-ons لإدارة مكونات
+الإطار بطريقة قابلة للتركيب. يمكن ربط المكونات بإشارات مثل
+``spider_opened`` و``spider_closed`` و``item_scraped`` و``item_dropped`` و
+``spider_error`` و``engine_started`` عبر ``from_crawler()``. لا تعتمد على
+ترتيب handlers للإشارات، لأنه غير مضمون [17]_.
+
+راقب الامتدادات المضمنة التالية:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - الامتداد
+     - الاستخدام
+   * - ``LogStats`` و``CoreStats``
+     - تسجيل عدد الصفحات والعناصر والسرعة وسبب الإغلاق.
+   * - ``CloseSpider``
+     - الإغلاق عند الوصول إلى حد وقت أو عناصر أو صفحات أو أخطاء.
+   * - ``SpiderState``
+     - حفظ ``spider.state`` مع ``JOBDIR`` بين التشغيلات.
+   * - ``MemoryUsage`` و``MemoryDebugger``
+     - مراقبة الذاكرة واكتشاف بعض المشكلات.
+   * - ``PeriodicLog``
+     - إخراج الإحصاءات بصورة دورية، بما فيها JSON عند إعدادها.
+   * - ``TelnetConsole``
+     - فحص المحرك أثناء التشغيل؛ لا تعرضه على شبكة عامة.
+
+الملفات والصور
+==============
+
+استخدم ``FilesPipeline`` عندما يخرج العنصر قائمة في ``file_urls``، واستخدم
+``ImagesPipeline`` عندما يخرج قائمة في ``image_urls``. بعد التنزيل تُملأ
+حقول ``files`` أو ``images`` بمسارات الملفات وحالتها وchecksum. يدعم
+ImagesPipeline تحويل الصور وإنشاء thumbnails والتحقق من الحد الأدنى للأبعاد
+[18]_.
+
+.. code-block:: python
+
+   ITEM_PIPELINES = {
+       "scrapy.pipelines.files.FilesPipeline": 1,
+   }
+   FILES_STORE = "downloads"
+
+
+   class DocumentSpider(scrapy.Spider):
+       name = "documents"
+       start_urls = ["https://example.com/documents"]
+
+       def parse(self, response):
+           yield {
+               "title": response.css("h1::text").get(),
+               "file_urls": response.css("a.download::attr(href)").getall(),
+           }
+
+يمكن تخزين الوسائط محليًا أو عبر FTP أو S3 أو GCS. لا تضع بيانات الاعتماد
+داخل URI في ملفات committed، ولا تنس أن pipeline يستخدم Downloader Middleware
+أثناء تنزيل الوسائط، لذلك تؤثر إعدادات proxy وretry وheaders فيه أيضًا.
+
+التخزين المؤقت والاستئناف
+=========================
+
+أثناء التطوير فعّل ``HTTPCACHE_ENABLED`` حتى لا تعيد تنزيل الاستجابات نفسها
+في كل تجربة. في الزحف الطويل أو المتقطع استخدم ``JOBDIR``:
+
+.. code-block:: bash
+
+   scrapy crawl products -s JOBDIR=crawls/products-1
+
+أوقف العملية إيقافًا نظيفًا، ثم نفذ الأمر نفسه لاستئنافها. يجب ألا تشارك
+مجلد job بين عنكبوتين أو تشغيلين مختلفين، ويجب حمايته مثل مصدر المشروع
+لأنه يحتوي حالة داخلية وقد يستخدم pickle [19]_.
+
+المحتوى الديناميكي وJavaScript
+===============================
+
+عندما تظهر البيانات في المتصفح ولا تظهر في استجابة Scrapy، لا تبدأ مباشرة
+بإضافة متصفح آلي. افتح Network panel في أدوات المطور وحدد طلب API الذي يعيد
+البيانات، ثم أعد إنتاجه باستخدام ``Request`` أو ``response.json()`` أو
+``Request.from_curl()``. ويمكن حفظ الاستجابة كما يراها Scrapy هكذا:
+
+.. code-block:: bash
+
+   scrapy fetch --nolog https://example.com > response.html
+
+إذا كانت البيانات داخل JavaScript ثابتًا، استخرج النص وحلله كـ JSON عند
+إمكان ذلك. استخدم headless browser فقط عندما لا يمكن إعادة إنتاج الطلبات؛
+وعند الحاجة إلى تكامل فعلي مع Scrapy، راجع ``scrapy-playwright`` بدل تجاوز
+معظم مكونات Scrapy باستعمال Playwright الخام [20]_.
+
+تشغيل Scrapy من Python
+======================
+
+يمكن تشغيل العناكب من سكربت بدل ``scrapy crawl``. استخدم
+``AsyncCrawlerProcess`` في البرامج الحديثة التي تعتمد على coroutines، أو
+``CrawlerProcess`` مع Deferreds. وإذا كانت لديك حلقة Twisted أو asyncio
+موجودة أصلًا، فاستخدم ``AsyncCrawlerRunner`` أو ``CrawlerRunner`` حتى لا
+يحاول Scrapy التحكم بحلقة التطبيق المضيف [21]_.
+
+.. code-block:: python
+
+   import scrapy
+   from scrapy.crawler import AsyncCrawlerProcess
+
+
+   class ProductSpider(scrapy.Spider):
+       name = "products"
+       start_urls = ["https://example.com/products"]
+
+       def parse(self, response):
+           yield {"title": response.css("h1::text").get()}
+
+
+   process = AsyncCrawlerProcess(
+       settings={"FEEDS": {"items.jsonl": {"format": "jsonlines"}}}
+   )
+   process.crawl(ProductSpider)
+   process.start()
+
+المراقبة وتحسين الأداء
+======================
+
+لا ترفع ``CONCURRENT_REQUESTS`` قبل معرفة عنق الزجاجة. يعرض ``LogStats``
+معدل الصفحات والعناصر، وتعرض إحصاءات ``crawler.stats`` أعداد الاستجابات
+والإعادات والأخطاء والـ cache وسبب الإغلاق. ويمكن لـ Telnet Console عرض
+حالة scheduler وdownloader أثناء التشغيل، لكن يجب حمايتها وعدم تعريضها
+لشبكة عامة [22]_.
+
+استخدم القياس بهذه الطريقة:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - المؤشر
+     - التفسير المحتمل
+   * - downloader ممتلئ
+     - عنق الزجاجة في الشبكة أو الموقع المستهدف.
+   * - scheduler يحتوي طلبات كثيرة
+     - ينتج العنكبوت طلبات أسرع من قدرة التنزيل، وقد ترتفع الذاكرة.
+   * - downloader وscheduler شبه فارغين
+     - callback لا ينتج طلبات بالسرعة الكافية.
+   * - ``needs_backout()`` أو active size مرتفع
+     - callbacks أو Item Pipelines أبطأ من وصول الاستجابات.
+   * - CPU عند نواة واحدة
+     - parsing أو pipelines قد تكون CPU-bound؛ قِس قبل تغيير التزامن.
+
+في broad crawl الذي يستهدف نطاقات كثيرة، راقب DNS والذاكرة وthread pool،
+واستخدم sitemap أو API أو bulk export متى توفر. رفع السرعة فوق قدرة الموقع
+قد يؤدي إلى 429 أو 503 أو حظر، فيصبح الزحف أبطأ بدل أن يكون أسرع [23]_.
+
+النشر والتشغيل المستمر
+======================
+
+التشغيل المحلي مناسب للتطوير. للتشغيل الطويل أو الدوري يمكن استخدام
+Scrapyd، وهو خادم مفتوح المصدر بواجهة HTTP لتشغيل العناكب ومراقبتها، أو
+Zyte Scrapy Cloud كخدمة مستضافة. يستخدم Scrapyd عادةً أداة
+``scrapyd-deploy``، بينما يستخدم Zyte Scrapy Cloud أداة ``shub``. راجع
+توثيق كل منصة قبل إعداد credentials أو schedules [24]_.
+
 الأمان والامتثال التشغيلي
 ==========================
 
@@ -629,6 +1049,23 @@ S3 أو رموز الجلسة سرية. ضعها في متغيرات البيئ�
 .. [6] `Repository pyproject.toml <https://github.com/ysrg2003/scrapy/blob/master/pyproject.toml>`_.
 .. [7] `Repository tox.ini <https://github.com/ysrg2003/scrapy/blob/master/tox.ini>`_.
 .. [8] `Repository security policy <https://github.com/ysrg2003/scrapy/blob/master/SECURITY.md>`_.
+.. [9] `Link Extractors <https://docs.scrapy.org/en/latest/topics/link-extractors.html>`_.
+.. [10] `Selectors <https://docs.scrapy.org/en/latest/topics/selectors.html>`_.
+.. [11] `Items <https://docs.scrapy.org/en/latest/topics/items.html>`_.
+.. [12] `Item Pipeline <https://docs.scrapy.org/en/latest/topics/item-pipeline.html>`_.
+.. [13] `Requests and Responses <https://docs.scrapy.org/en/latest/topics/request-response.html>`_.
+.. [14] `Feed Exports <https://docs.scrapy.org/en/latest/topics/feed-exports.html>`_.
+.. [15] `Settings <https://docs.scrapy.org/en/latest/topics/settings.html>`_.
+.. [16] `Downloader Middleware <https://docs.scrapy.org/en/latest/topics/downloader-middleware.html>`_.
+.. [17] `Signals <https://docs.scrapy.org/en/latest/topics/signals.html>`_.
+.. [18] `Downloading and processing files and images <https://docs.scrapy.org/en/latest/topics/media-pipeline.html>`_.
+.. [19] `Jobs: pausing and resuming crawls <https://docs.scrapy.org/en/latest/topics/jobs.html>`_.
+.. [20] `Selecting dynamically-loaded content <https://docs.scrapy.org/en/latest/topics/dynamic-content.html>`_.
+.. [21] `Common Practices <https://docs.scrapy.org/en/latest/topics/practices.html>`_.
+.. [22] `Stats Collection <https://docs.scrapy.org/en/latest/topics/stats.html>`_.
+.. [23] `Optimization <https://docs.scrapy.org/en/latest/topics/optimize.html>`_.
+.. [24] `Deploying Spiders <https://docs.scrapy.org/en/latest/topics/deploy.html>`_.
+.. [25] `Spiders <https://docs.scrapy.org/en/latest/topics/spiders.html>`_.
 
 Scrapy_ هو إطار لاستخلاص البيانات من الويب، وهو متعدد المنصات ويتطلب
 Python 3.10 أو أحدث. تتم صيانته بواسطة `Zyte <https://www.zyte.com/>`_
